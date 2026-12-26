@@ -1,0 +1,374 @@
+name: Build Launcher
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Make project
+        run: |
+          mkdir -p app/src/main/java/com/my/launcher
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.my.launcher'
+              compileOptions { encoding 'UTF-8' }
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.my.launcher'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 3
+                  versionName '3.0'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <queries>
+              <intent>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+              </intent>
+            </queries>
+            <application android:label="Neon Launcher"
+                android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:launchMode="singleTask">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.HOME" />
+                  <category android:name="android.intent.category.DEFAULT" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/my/launcher/MainActivity.java <<'EOF'
+          package com.my.launcher;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.graphics.*;
+          import android.graphics.drawable.Drawable;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.view.*;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              private final int[] colors = {0xFF00FFC8, 0xFFFF2E88, 0xFF4DA6FF, 0xFFFFC400};
+              private final String[] modes = {"ALL", "GAMES", "FAV"};
+              private final List<ResolveInfo> all = new ArrayList<>();
+              private final List<ResolveInfo> shown = new ArrayList<>();
+              private final Map<String, Drawable> icons = new HashMap<>();
+              private SharedPreferences prefs;
+              private Home home;
+              private int mode;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  prefs = getSharedPreferences("neon", MODE_PRIVATE);
+                  requestWindowFeature(Window.FEATURE_NO_TITLE);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+                  if (Build.VERSION.SDK_INT >= 28) {
+                      WindowManager.LayoutParams lp = getWindow().getAttributes();
+                      lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER;
+                      getWindow().setAttributes(lp);
+                  }
+                  home = new Home(this);
+                  setContentView(home);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  PackageManager pm = getPackageManager();
+                  Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  all.clear();
+                  all.addAll(pm.queryIntentActivities(main, 0));
+                  Collections.sort(all, new ResolveInfo.DisplayNameComparator(pm));
+                  icons.clear();
+                  home.wheel = false;
+                  filter();
+              }
+
+              @Override
+              public void onBackPressed() {
+                  home.wheel = false;
+                  home.invalidate();
+              }
+
+              private boolean isFav(ResolveInfo a) {
+                  return prefs.getBoolean("fav_" + a.activityInfo.packageName, false);
+              }
+
+              private boolean isGame(ResolveInfo a) {
+                  ApplicationInfo i = a.activityInfo.applicationInfo;
+                  boolean auto = (i.flags & ApplicationInfo.FLAG_IS_GAME) != 0
+                          || (Build.VERSION.SDK_INT >= 26 && i.category == ApplicationInfo.CATEGORY_GAME);
+                  return prefs.getBoolean("game_" + i.packageName, auto);
+              }
+
+              private void filter() {
+                  shown.clear();
+                  for (ResolveInfo a : all) {
+                      if (mode == 1 && !isGame(a)) continue;
+                      if (mode == 2 && !isFav(a)) continue;
+                      shown.add(a);
+                  }
+                  home.offset = 0;
+                  home.speed = 0;
+                  home.invalidate();
+              }
+
+              private void open(ResolveInfo a) {
+                  Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  i.setComponent(new ComponentName(a.activityInfo.packageName, a.activityInfo.name));
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  try {
+                      startActivity(i);
+                  } catch (Exception e) {
+                      home.invalidate();
+                  }
+              }
+
+              private void menu(ResolveInfo a) {
+                  String pkg = a.activityInfo.packageName;
+                  String[] items = {isFav(a) ? "Remove from FAV" : "Add to FAV",
+                          isGame(a) ? "Remove from GAMES" : "Add to GAMES", "App info"};
+                  new AlertDialog.Builder(this).setTitle(a.loadLabel(getPackageManager()))
+                          .setItems(items, (d, w) -> {
+                              if (w == 0) prefs.edit().putBoolean("fav_" + pkg, !isFav(a)).apply();
+                              if (w == 1) prefs.edit().putBoolean("game_" + pkg, !isGame(a)).apply();
+                              if (w == 2) startActivity(new Intent(
+                                      Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + pkg)));
+                              filter();
+                          }).show();
+              }
+
+              private class Home extends View {
+                  boolean wheel;
+                  float offset, speed;
+                  private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Path path = new Path();
+                  private final GestureDetector touch;
+                  private final float d = getResources().getDisplayMetrics().density;
+
+                  Home(Context c) {
+                      super(c);
+                      touch = new GestureDetector(c, new GestureDetector.SimpleOnGestureListener() {
+                          public boolean onDown(MotionEvent e) {
+                              speed = 0;
+                              return true;
+                          }
+
+                          public boolean onScroll(MotionEvent a, MotionEvent e, float dx, float dy) {
+                              if (wheel) {
+                                  // turn the wheel by the change of finger angle around the centre
+                                  double now = Math.atan2(e.getY() - cy(), e.getX() - cx());
+                                  double before = Math.atan2(e.getY() + dy - cy(), e.getX() + dx - cx());
+                                  double turn = Math.toDegrees(now - before);
+                                  if (turn > 180) turn -= 360;
+                                  if (turn < -180) turn += 360;
+                                  offset -= (float) turn / 36f;
+                                  invalidate();
+                              }
+                              return true;
+                          }
+
+                          public boolean onFling(MotionEvent a, MotionEvent e, float vx, float vy) {
+                              if (wheel) {
+                                  float x = e.getX() - cx(), y = e.getY() - cy();
+                                  float spin = (x * vy - y * vx) / Math.max(1f, x * x + y * y);
+                                  speed = -(float) Math.toDegrees(spin) / 36f / 30f;
+                              }
+                              return true;
+                          }
+
+                          public boolean onSingleTapUp(MotionEvent e) {
+                              tap(e.getX(), e.getY());
+                              return true;
+                          }
+
+                          public void onLongPress(MotionEvent e) {
+                              if (wheel) {
+                                  ResolveInfo a = at(e.getX(), e.getY());
+                                  if (a != null) menu(a);
+                              } else {
+                                  prefs.edit().putInt("color", (prefs.getInt("color", 0) + 1) % colors.length).apply();
+                                  invalidate();
+                              }
+                          }
+                      });
+                  }
+
+                  public boolean onTouchEvent(MotionEvent e) {
+                      return touch.onTouchEvent(e);
+                  }
+
+                  float cx() { return getWidth() / 2f; }
+                  float cy() { return getHeight() * 0.55f; }
+                  float radius() { return getWidth() * 0.38f; }
+
+                  // where app i sits on the wheel, or null when it is not visible
+                  private float[] spot(int i) {
+                      int n = shown.size();
+                      float pos = ((i - offset) % n + n) % n;
+                      if (pos >= n / 2f) pos -= n;
+                      if (pos < -5 || pos >= 5) return null;
+                      double angle = Math.toRadians(-90 + pos * 36);
+                      return new float[]{cx() + radius() * (float) Math.cos(angle),
+                              cy() + radius() * (float) Math.sin(angle)};
+                  }
+
+                  private ResolveInfo at(float x, float y) {
+                      for (int i = 0; i < shown.size(); i++) {
+                          float[] s = spot(i);
+                          if (s != null && Math.hypot(x - s[0], y - s[1]) < 32 * d) return shown.get(i);
+                      }
+                      return null;
+                  }
+
+                  private void tap(float x, float y) {
+                      if (!wheel) {
+                          if (Math.hypot(x - cx(), y - (getHeight() - 70 * d)) < 55 * d) wheel = true;
+                      } else if (Math.hypot(x - cx(), y - cy()) < radius() * 0.55f) {
+                          mode = (mode + 1) % modes.length;
+                          filter();
+                      } else {
+                          ResolveInfo a = at(x, y);
+                          if (a != null) open(a);
+                          else if (y > getHeight() - 140 * d) wheel = false;
+                      }
+                      invalidate();
+                  }
+
+                  private void text(Canvas c, String s, float x, float y, float size, int color, Paint.Align align) {
+                      p.setStyle(Paint.Style.FILL);
+                      p.setColor(color);
+                      p.setTextSize(size * d);
+                      p.setTextAlign(align);
+                      p.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
+                      c.drawText(s, x, y, p);
+                  }
+
+                  private void liquid(Canvas c, int neon) {
+                      float t = (SystemClock.uptimeMillis() % 6000) / 6000f * (float) (Math.PI * 2);
+                      float w = getWidth(), h = getHeight();
+                      for (int k = 0; k < 3; k++) {
+                          float base = h * (0.62f + k * 0.09f);
+                          path.reset();
+                          path.moveTo(0, h);
+                          for (int i = 0; i <= 40; i++) {
+                              double a = i / 40.0 * Math.PI * 2 + (k % 2 == 0 ? t : -t) + k * 2;
+                              path.lineTo(w * i / 40f, base + (float) Math.sin(a) * 22 * d);
+                          }
+                          path.lineTo(w, h);
+                          path.close();
+                          p.setStyle(Paint.Style.FILL);
+                          p.setColor((neon & 0x00FFFFFF) | 0x22000000);
+                          c.drawPath(path, p);
+                      }
+                  }
+
+                  private void stats(Canvas c, int neon) {
+                      Intent b = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                      if (b == null) return;
+                      int level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100
+                              / Math.max(1, b.getIntExtra(BatteryManager.EXTRA_SCALE, 100));
+                      int h = b.getIntExtra(BatteryManager.EXTRA_HEALTH, 0);
+                      String health = h == BatteryManager.BATTERY_HEALTH_GOOD ? "GOOD"
+                              : h == BatteryManager.BATTERY_HEALTH_OVERHEAT ? "OVERHEAT"
+                              : h == BatteryManager.BATTERY_HEALTH_COLD ? "COLD"
+                              : h == BatteryManager.BATTERY_HEALTH_DEAD ? "DEAD"
+                              : h == BatteryManager.BATTERY_HEALTH_OVER_VOLTAGE ? "OVER VOLT" : "UNKNOWN";
+                      float temp = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f;
+                      float x = getWidth() - 16 * d;
+                      text(c, "BATTERY " + level + "%", x, 90 * d, 15, neon, Paint.Align.RIGHT);
+                      text(c, "HEALTH " + health, x, 112 * d, 13, Color.WHITE, Paint.Align.RIGHT);
+                      text(c, "TEMP " + temp + "°C", x, 132 * d, 13, Color.WHITE, Paint.Align.RIGHT);
+                  }
+
+                  protected void onDraw(Canvas c) {
+                      int neon = colors[prefs.getInt("color", 0)];
+                      c.drawColor(0xFF06071A);
+                      liquid(c, neon);
+
+                      Date now = new Date();
+                      text(c, new SimpleDateFormat("hh:mm:ss a", Locale.US).format(now),
+                              16 * d, 40 * d, 24, neon, Paint.Align.LEFT);
+                      text(c, new SimpleDateFormat("EEE, dd MMM yyyy", Locale.US).format(now),
+                              16 * d, 62 * d, 13, Color.WHITE, Paint.Align.LEFT);
+                      stats(c, neon);
+
+                      if (wheel) {
+                          if (Math.abs(speed) > 0.002f) {
+                              offset += speed;
+                              speed *= 0.92f;
+                          }
+                          p.setStyle(Paint.Style.STROKE);
+                          p.setStrokeWidth(2 * d);
+                          p.setColor(neon);
+                          c.drawCircle(cx(), cy(), radius(), p);
+                          c.drawCircle(cx(), cy(), radius() * 0.55f, p);
+                          text(c, modes[mode], cx(), cy() - 6 * d, 20, neon, Paint.Align.CENTER);
+                          text(c, "tap: change", cx(), cy() + 16 * d, 11, Color.GRAY, Paint.Align.CENTER);
+                          PackageManager pm = getPackageManager();
+                          for (int i = 0; i < shown.size(); i++) {
+                              float[] s = spot(i);
+                              if (s == null) continue;
+                              ResolveInfo a = shown.get(i);
+                              String key = a.activityInfo.packageName + a.activityInfo.name;
+                              Drawable icon = icons.get(key);
+                              if (icon == null) {
+                                  icon = a.loadIcon(pm);
+                                  icons.put(key, icon);
+                              }
+                              int r = (int) (25 * d), x = (int) s[0], y = (int) s[1];
+                              icon.setBounds(x - r, y - r, x + r, y + r);
+                              icon.draw(c);
+                              String name = a.loadLabel(pm).toString();
+                              if (name.length() > 9) name = name.substring(0, 8) + "…";
+                              text(c, name, x, y + r + 13 * d, 10, Color.WHITE, Paint.Align.CENTER);
+                          }
+                          text(c, "CLOSE", cx(), getHeight() - 60 * d, 14, neon, Paint.Align.CENTER);
+                      } else {
+                          float y = getHeight() - 70 * d;
+                          p.setStyle(Paint.Style.STROKE);
+                          p.setStrokeWidth(3 * d);
+                          p.setColor(neon);
+                          c.drawCircle(cx(), y, 36 * d, p);
+                          text(c, "APPS", cx(), y + 5 * d, 14, neon, Paint.Align.CENTER);
+                      }
+                      postInvalidateDelayed(33);
+                  }
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NeonLauncher
+          path: app/build/outputs/apk/debug/app-debug.apk
+          
